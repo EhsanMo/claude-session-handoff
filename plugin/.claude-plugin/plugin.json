@@ -1,7 +1,7 @@
 {
   "name": "session-handoff-auto",
   "displayName": "Session Handoff Auto",
-  "version": "0.1.0",
+  "version": "0.1.1",
   "description": "Carries context between Claude Code sessions: summarizes each session on close and hands the note to the next session started in the same repo",
   "author": { "name": "Ehsan Moradi" },
   "keywords": ["session", "handoff", "resume", "context", "hooks"],
