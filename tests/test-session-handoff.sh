@@ -1295,6 +1295,8 @@ if command -v iconv >/dev/null 2>&1; then
     ok "Persian provisional note stays valid UTF-8 past the caps"
   else
     bad "Persian provisional note stays valid UTF-8 past the caps"
+    iconv -f UTF-8 -t UTF-8 "$enote" 2>&1 >/dev/null | head -n 3
+    grep -n 'MARKER-PE\|REDACTED' "$enote" | LC_ALL=C cut -c1-40 | od -An -tx1 | head -n 12
   fi
 else
   ok "iconv unavailable — UTF-8 cut test skipped"

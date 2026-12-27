@@ -200,15 +200,13 @@ claimed_note=""
 [ -e "$claimed_marker" ] && claimed_note="$(cat "$claimed_marker" 2>/dev/null)"
 clear_claim() { rm -f "$claimed_marker" 2>/dev/null; }
 
-# Cut-and-clean for byte-capped text. A byte cut can split a UTF-8 character at
-# either end, and iconv -c drops the partial bytes. Without iconv the cut is
-# left as it is.
+# Cleans byte-capped text. A byte cut can split a UTF-8 character at either end:
+# drop leading continuation bytes and a trailing character that lacks some of its
+# bytes. Done on bytes with sed, because `iconv -c` differs between platforms.
 utf8_clean() {
-  if command -v iconv >/dev/null 2>&1; then
-    iconv -c -f UTF-8 -t UTF-8 2>/dev/null
-  else
-    cat
-  fi
+  LC_ALL=C sed -E \
+    -e $'1s/^[\x80-\xBF]+//' \
+    -e $'$s/([\xC2-\xDF]|[\xE0-\xEF][\x80-\xBF]?|[\xF0-\xF4][\x80-\xBF]{0,2})$//'
 }
 
 # Replaces $2 with the contents of $1 in one rename. The temp name ends in
