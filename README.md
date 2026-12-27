@@ -63,16 +63,27 @@ not served as a stale brief.
  SessionEnd (session closes)
    |
    v
+ hook: re-run itself as a detached worker (setsid, or nohup), wait for the
+ provisional note (at most ~1s), exit 0
+   |
+   v   (worker, keeps running after the hook returns)
  transcript -> keep user/assistant text, drop tool payloads
    |
    v
  scrub credential-shaped text (regex, best effort)
    |
    v
+ provisional note: last user + assistant text, no model
+   -> <DIR>/<repo-path>@<branch>/<session-id>.md  (+ NEXT_PROMPT.md)
+   |
+   v
  claude -p --model $SESSION_HANDOFF_MODEL   <- nested headless summarizer
    |
    v
- <DIR>/<repo-path>@<branch>/<session-id>.md   (+ NEXT_PROMPT.md, global log)
+ success (exit 0 and a ===RESUME=== section with text)?
+   yes -> replace the provisional note, append the global log
+   no  -> keep the provisional note (with a claimed note below it),
+          append one line to <DIR>/errors.log
 
  SessionStart (new session starts)
    |
@@ -85,6 +96,39 @@ not served as a stale brief.
    v
  emit as SessionStart additionalContext (framed as untrusted, wait for the user)
 ```
+
+**Why the worker is detached.** Claude Code gives a plugin SessionEnd hook about
+1.5 seconds. Its `timeout` in `hooks.json` does not raise that budget. The
+summarizer takes 3 to 13 seconds, so a hook that ran it inline was killed before
+it wrote anything. The hook now re-runs this same script as a worker in its own
+session (`setsid`; `nohup` where `setsid` is missing), waits until the worker has
+written the provisional note or exited (polling every 50 ms for at most about a
+second), and exits 0. Killing the hook's process group does not kill the worker.
+Set `SESSION_HANDOFF_SYNC=1` to skip the detach and run in the foreground, which
+is what the test suite does.
+
+**The provisional note (the fallback excerpt).** Before the summarizer runs, the
+worker writes a note built without a model: one line saying it is an automatic
+excerpt, then the last user message (about 1000 bytes, from its start) and the
+last assistant message (about 4000 bytes, from its end). Both go through the same
+scrubber as the transcript, before they are cut. So a summarizer that fails,
+times out, or is slower than the next session start still leaves something to
+resume from.
+
+**Success test.** The summary replaces the provisional note only when the
+summarizer exits 0 and its output has a `===RESUME===` line followed by
+non-empty text. Otherwise the provisional note stays. If the session had been
+served a handoff, or an earlier close had already written a summary for it, that
+older note (up to 8000 bytes) is appended below the excerpt. Either way
+one line is appended to `<DIR>/errors.log`: time, session id, exit code, and the
+first 200 bytes of the scrubbed output. The log keeps its last 200 lines. A
+failed summary is never written to the global log.
+
+**Already served.** On `/clear`, the next session's start hook can take the
+provisional note before the summary replaces it. The replacement runs under the
+start hook's lock. If the note on disk is the one this close wrote and it has
+already been served, the replacement's digest is recorded in `.consumed` too, so
+the same text is not served again.
 
 A session that did not touch at least `SESSION_HANDOFF_MIN_TOOL_CALLS` tools is
 treated as a one-shot question and gets no summarizer call and no handoff. A
@@ -146,11 +190,14 @@ All settings are environment variables. None is required.
 | `SESSION_HANDOFF_MAX_AGE_DAYS` | `14` | Handoffs older than this are ignored |
 | `SESSION_HANDOFF_MIN_TOOL_CALLS` | `5` | Sessions with fewer tool calls get no handoff (`0` keeps every session) |
 | `SESSION_HANDOFF_EXCERPT_BYTES` | `14000` | Size cap on the transcript text sent to the summarizer; the tail is kept |
-| `SESSION_HANDOFF_SUMMARY_TIMEOUT` | `45` | Seconds before the summarizer call is abandoned. Capped at `50`, inside the 60-second hook timeout |
+| `SESSION_HANDOFF_SUMMARY_TIMEOUT` | `45` | Seconds before the summarizer call is abandoned. Capped at `50`, so one stalled call cannot hold the worker for long |
 | `SESSION_HANDOFF_KEY_LOG_REGEX` | unset (off) | Opt-in. A `grep -E` pattern matched at the start of the branch name. When it matches, the summary is also appended to `<DIR>/decisions/<match>.md`. Example: `[A-Z]+-[0-9]+` for ticket keys |
 | `SESSION_HANDOFF_DISABLE` | unset | Set to `1` to turn both hooks off completely. Checked first, so nothing is read or written |
 | `SESSION_HANDOFF_NO_RECURSE` | unset | Internal. Set on the nested summarizer call. Either this or `CLAUDE_HOOK_NO_RECURSE` set to `1` makes both hooks exit at once. Do not set it yourself |
 | `CLAUDE_HOOK_NO_RECURSE` | unset | Internal, same effect as `SESSION_HANDOFF_NO_RECURSE`. The nested summarizer call sets both |
+| `SESSION_HANDOFF_SYNC` | unset | Set to `1` to run the SessionEnd work in the foreground instead of a detached worker. Mainly for tests and debugging. Foreground runs are subject to the harness's SessionEnd budget (about 1.5 s), so the summary is usually lost |
+| `SESSION_HANDOFF_WORKER` | unset | Internal. Set on the detached copy of the SessionEnd hook. Do not set it yourself |
+| `SESSION_HANDOFF_SIGNAL` | unset | Internal. Path the worker touches once the provisional note is on disk (or on exit), so the hook can return |
 | `SESSION_HANDOFF_CLAIM_DELAY` | unset | Test seam only. Widens the claim window in the test suite |
 
 Numeric settings that are not whole numbers fall back to their defaults.
@@ -159,7 +206,10 @@ Numeric settings that are not whole numbers fall back to their defaults.
 
 Under `<DIR>` (default `~/.claude/session-log`):
 
-- `<slug>.md`: append-only log of every summary for the repo and branch
+- `<slug>.md`: append-only log of every successful summary for the repo and
+  branch. A failed summary is not written here
+- `errors.log` (in `<DIR>`): one line per failed summary (time, session id, exit
+  code, start of the output). The last 200 lines are kept
 - `<slug>/<session-id>.md`: the resume prompt of each session. This is what
   SessionStart reads. The newest 20 are kept.
 - `<slug>/NEXT_PROMPT.md`: a copy of the most recently closed session's file,
@@ -207,8 +257,11 @@ benchmark.
   that, about 3,510 tokens are the excerpt and about 150 are the prompt template.
   A skipped session makes no call.
 - **Timeouts.** `plugin/hooks/hooks.json` allows 10 s for SessionStart and 60 s for
-  SessionEnd. The summarizer call defaults to `SESSION_HANDOFF_SUMMARY_TIMEOUT`
-  (45 s) and is clamped to 50 s, inside the SessionEnd limit.
+  SessionEnd, but Claude Code gives SessionEnd hooks only about 1.5 s whatever
+  the file says. So the SessionEnd hook returns as soon as the provisional note
+  is on disk (about 1 s at most), and the summarizer runs in the detached worker.
+  The summarizer call defaults to `SESSION_HANDOFF_SUMMARY_TIMEOUT` (45 s) and is
+  clamped to 50 s, which bounds the worker.
 
 ### Token and session-length impact
 

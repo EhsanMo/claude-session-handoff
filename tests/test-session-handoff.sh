@@ -7,6 +7,12 @@
 #   - session-start-resume.sh: the resume prompt reaches the next session once.
 #   - session-log-common.sh: the slug is path+branch, so folders that share a
 #     basename stay apart; the scrubber redacts each credential shape.
+#   - session-end-log.sh worker (0.1.1): the hook detaches and returns within the
+#     harness's 1.5s, a provisional note is on disk before the summary, a failed
+#     summarizer keeps that note and logs to errors.log, and a replaced note is
+#     not served twice. Sections after "--- detached worker" are those tests.
+#   The suite runs with SESSION_HANDOFF_SYNC=1 (foreground, no detach), so the
+#   older tests keep their meaning. Only the worker tests unset it, per call.
 #
 # Ordering assertions rely on sub-second file mtimes (GNU find -printf). On BSD
 # find, files written within the same second tie, and the suite will see that tie.
@@ -40,6 +46,8 @@ printf '===SUMMARY===\n- did %s\n===RESUME===\ncontinue %s\n' "$tag" "$tag"
 STUB
 chmod +x "$tmp/bin/claude"
 export PATH="$tmp/bin:$PATH"
+# Foreground mode for the older tests. The worker tests at the end unset it per call.
+export SESSION_HANDOFF_SYNC=1
 export HOME="$tmp/home"
 mkdir -p "$HOME"
 
@@ -1096,6 +1104,224 @@ if command -v jq >/dev/null 2>&1; then
     || bad "marketplace.json has top-level description"
 else
   ok "jq unavailable — marketplace description test skipped"
+fi
+
+# --- detached worker, provisional note, success test (0.1.1) ---------------
+# Each case has a repo folder of its own, so claims and ledgers never cross.
+# A real summary is asserted by "continue MARKER-X", a line only the stub's
+# summary has. The provisional note holds MARKER-X too, but never that line.
+pl() { printf '{"transcript_path":"%s","cwd":"%s","session_id":"%s"}' "$1" "$2" "$3"; }
+newwork() { mkdir -p "$tmp/work/$1"; printf '%s' "$tmp/work/$1"; }
+wait_for() { # $1 = fixed text, $2 = file, $3 = polls of 0.2s
+  local i=0
+  while [ "$i" -lt "$3" ]; do
+    grep -qF "$1" "$2" 2>/dev/null && return 0
+    sleep 0.2
+    i=$((i + 1))
+  done
+  return 1
+}
+normal_stub() {
+  cat > "$tmp/bin/claude" <<'STUBN'
+#!/usr/bin/env bash
+prompt="$(cat)"
+sleep "${STUB_DELAY:-0.4}"
+tag="$(printf '%s' "$prompt" | grep -oE 'MARKER-[A-Z]+' | head -1)"
+printf '===SUMMARY===\n- did %s\n===RESUME===\ncontinue %s\n' "$tag" "$tag"
+STUBN
+  chmod +x "$tmp/bin/claude"
+}
+fail_stub() {
+  cat > "$tmp/bin/claude" <<'STUBF'
+#!/usr/bin/env bash
+cat >/dev/null
+printf 'Failed to authenticate: x\n'
+exit 1
+STUBF
+  chmod +x "$tmp/bin/claude"
+}
+
+# a. Detached: the hook returns at once with the provisional note on disk, and
+#    the real summary lands a few seconds later.
+normal_stub
+wa="$(newwork detach)"
+handoff_slugs "$wa"
+adir="$HOME/.claude/session-log/$HANDOFF_SLUG"
+mk_transcript "$tmp/t-pa.jsonl" MARKER-PA
+t0=$SECONDS
+pl "$tmp/t-pa.jsonl" "$wa" sess-pa | env -u SESSION_HANDOFF_SYNC STUB_DELAY=3 "$HOOK" >/dev/null 2>&1
+el=$((SECONDS - t0))
+[ "$el" -le 1 ] && ok "detached hook returns at once (${el}s)" \
+  || bad "detached hook returns at once (${el}s, want under 2s)"
+if grep -qF 'Automatic excerpt' "$adir/sess-pa.md" 2>/dev/null \
+  && grep -qF 'MARKER-PA second line' "$adir/sess-pa.md" 2>/dev/null \
+  && ! grep -qF 'continue MARKER-PA' "$adir/sess-pa.md" 2>/dev/null; then
+  ok "provisional note on disk when the hook returns"
+else
+  bad "provisional note on disk when the hook returns"
+fi
+wait_for 'continue MARKER-PA' "$adir/sess-pa.md" 30 \
+  && ok "real summary replaces the provisional note within 6s" \
+  || bad "real summary replaces the provisional note within 6s"
+sleep 1
+
+# b. Survives a kill: the hook runs in a process group that is killed at 1.5s.
+#    The worker has its own session (or group), so the summary still lands. The
+#    group is kept alive by a trailing sleep, so the kill has a target.
+normal_stub
+wb="$(newwork killed)"
+handoff_slugs "$wb"
+bdir="$HOME/.claude/session-log/$HANDOFF_SLUG"
+mk_transcript "$tmp/t-pb.jsonl" MARKER-PB
+pl "$tmp/t-pb.jsonl" "$wb" sess-pb > "$tmp/pb.json"
+set -m
+( set +m; env -u SESSION_HANDOFF_SYNC STUB_DELAY=3 "$HOOK" < "$tmp/pb.json" >/dev/null 2>&1; sleep 5 ) &
+pgrp=$!
+set +m
+sleep 1.5
+if kill -TERM -- "-$pgrp" 2>/dev/null; then krc=ok; else krc=none; fi
+[ "$krc" = ok ] && ok "hook process group was alive and got the kill" \
+  || bad "hook process group was alive and got the kill"
+wait_for 'continue MARKER-PB' "$bdir/sess-pb.md" 40 \
+  && ok "summary lands after the hook's group is killed" \
+  || bad "summary lands after the hook's group is killed"
+sleep 1
+
+# c. A failing summarizer keeps the provisional note, appends the failure to
+#    errors.log, and leaves the global log alone. Foreground, so no detach.
+fail_stub
+wc_="$(newwork failing)"
+handoff_slugs "$wc_"
+cdir="$HOME/.claude/session-log/$HANDOFF_SLUG"
+mk_transcript "$tmp/t-pc.jsonl" MARKER-PC
+pl "$tmp/t-pc.jsonl" "$wc_" sess-pc | "$HOOK" >/dev/null 2>&1
+if grep -qF 'MARKER-PC first line' "$cdir/sess-pc.md" 2>/dev/null \
+  && grep -qF 'MARKER-PC second line' "$cdir/sess-pc.md" 2>/dev/null \
+  && ! grep -qF 'resume prompt unavailable' "$cdir/sess-pc.md" 2>/dev/null; then
+  ok "failed summary keeps the last user and assistant text"
+else
+  bad "failed summary keeps the last user and assistant text"
+fi
+grep -qF 'sess-pc' "$HOME/.claude/session-log/errors.log" 2>/dev/null \
+  && grep -qF 'exit 1: Failed to authenticate' "$HOME/.claude/session-log/errors.log" 2>/dev/null \
+  && ok "failure appended to errors.log" || bad "failure appended to errors.log"
+! grep -qF 'sess-pc' "$HOME/.claude/session-log/${HANDOFF_SLUG}.md" 2>/dev/null \
+  && ok "failed summary kept out of the global log" \
+  || bad "failed summary kept out of the global log"
+
+# c2. The same failure from a claimed session keeps its own excerpt and appends
+#     the claimed note, so neither is lost.
+normal_stub
+wc2="$(newwork failing-claimed)"
+handoff_slugs "$wc2"
+c2dir="$HOME/.claude/session-log/$HANDOFF_SLUG"
+mk_transcript "$tmp/t-pc2a.jsonl" MARKER-PCA 9
+pl "$tmp/t-pc2a.jsonl" "$wc2" sess-pc2a | "$HOOK" >/dev/null 2>&1
+printf '{"cwd":"%s","source":"startup","session_id":"sess-pc2b"}' "$wc2" | "$START_HOOK" >/dev/null 2>&1
+mk_transcript "$tmp/t-pc2b.jsonl" MARKER-PCB 9
+fail_stub
+pl "$tmp/t-pc2b.jsonl" "$wc2" sess-pc2b | "$HOOK" >/dev/null 2>&1
+carried="$(printf '{"cwd":"%s","source":"startup","session_id":"sess-pc2c"}' "$wc2" | "$START_HOOK" 2>/dev/null \
+  | jq -r '.hookSpecificOutput.additionalContext' 2>/dev/null)"
+printf '%s' "$carried" | grep -qF 'continue MARKER-PCA' && printf '%s' "$carried" | grep -qF 'MARKER-PCB second line' \
+  && ok "claimed session whose summary fails hands on its excerpt and the claimed note" \
+  || bad "claimed session whose summary fails hands on its excerpt and the claimed note"
+[ ! -e "$HOME/.claude/session-log/.claimed/sess-pc2b" ] \
+  && ok "failed claimed session releases its claim" || bad "failed claimed session releases its claim"
+
+# c3. A reopened session whose second summary fails keeps the first summary.
+normal_stub
+wc3="$(newwork reopened)"
+handoff_slugs "$wc3"
+c3file="$HOME/.claude/session-log/$HANDOFF_SLUG/sess-pc3.md"
+mk_transcript "$tmp/t-pc3.jsonl" MARKER-PCC
+pl "$tmp/t-pc3.jsonl" "$wc3" sess-pc3 | "$HOOK" >/dev/null 2>&1
+fail_stub
+pl "$tmp/t-pc3.jsonl" "$wc3" sess-pc3 | "$HOOK" >/dev/null 2>&1
+grep -qF 'continue MARKER-PCC' "$c3file" && grep -qF 'Automatic excerpt' "$c3file" \
+  && ok "reopened session keeps its earlier summary when the new one fails" \
+  || bad "reopened session keeps its earlier summary when the new one fails"
+
+# d. A provisional note the start hook already served must not come back as a
+#    second copy once the summary replaces it.
+normal_stub
+wd="$(newwork consumed)"
+handoff_slugs "$wd"
+ddir="$HOME/.claude/session-log/$HANDOFF_SLUG"
+mk_transcript "$tmp/t-pd.jsonl" MARKER-PD
+pl "$tmp/t-pd.jsonl" "$wd" sess-pd | env -u SESSION_HANDOFF_SYNC STUB_DELAY=3 "$HOOK" >/dev/null 2>&1
+served1="$(printf '{"cwd":"%s","source":"clear","session_id":"sess-pd-next"}' "$wd" | "$START_HOOK" 2>/dev/null \
+  | jq -r '.hookSpecificOutput.additionalContext' 2>/dev/null)"
+printf '%s' "$served1" | grep -qF 'Automatic excerpt' \
+  && ok "start hook served the provisional note first" \
+  || bad "start hook served the provisional note first"
+wait_for 'continue MARKER-PD' "$ddir/sess-pd.md" 40 \
+  && ok "summary replaced the already-served provisional note" \
+  || bad "summary replaced the already-served provisional note"
+served2="$(printf '{"cwd":"%s","source":"clear","session_id":"sess-pd-later"}' "$wd" | "$START_HOOK" 2>/dev/null \
+  | jq -r '.hookSpecificOutput.additionalContext' 2>/dev/null)"
+! printf '%s' "$served2" | grep -qF 'MARKER-PD' \
+  && ok "replaced note is not served a second time" \
+  || bad "replaced note is not served a second time"
+sleep 1
+
+# e. Secrets in the last assistant text are redacted in the provisional note,
+#    and Persian text longer than both caps is cut without breaking UTF-8.
+fail_stub
+we="$(newwork redact)"
+handoff_slugs "$we"
+edir="$HOME/.claude/session-log/$HANDOFF_SLUG"
+fa='سلام دنیا این یک متن فارسی طولانی برای آزمایش برش بایت است '
+long=""
+i=0
+while [ "$i" -lt 40 ]; do long="$long$fa"; i=$((i + 1)); done
+ue="$tmp/t-pe.jsonl"
+: > "$ue"
+printf '%s\n' "{\"type\":\"user\",\"message\":{\"content\":[{\"type\":\"text\",\"text\":\"MARKER-PE $long\"}]}}" >> "$ue"
+for i in 1 2 3 4 5 6; do
+  printf '%s\n' "{\"type\":\"assistant\",\"message\":{\"content\":[{\"type\":\"tool_use\",\"name\":\"Bash\",\"id\":\"e$i\",\"input\":{}}]}}" >> "$ue"
+done
+printf '%s\n' "{\"type\":\"assistant\",\"message\":{\"content\":[{\"type\":\"text\",\"text\":\"MARKER-PE done. $long token ghp_abcdefghijklmnopqrstuvwxyz0123456789 and password=hunter2hunter2\"}]}}" >> "$ue"
+pl "$ue" "$we" sess-pe | "$HOOK" >/dev/null 2>&1
+enote="$edir/sess-pe.md"
+if grep -qF 'ghp_abcdefghij' "$enote" 2>/dev/null || grep -qF 'hunter2hunter2' "$enote" 2>/dev/null; then
+  bad "secrets absent from the provisional note"
+else
+  grep -qF '[REDACTED]' "$enote" 2>/dev/null && ok "secrets redacted in the provisional note" \
+    || bad "secrets redacted in the provisional note"
+fi
+# Strict decode with perl: macOS iconv rejects valid files of this size.
+utf8_valid() {
+  perl -MEncode -e 'local $/; my $b = <STDIN>; exit(eval { decode("UTF-8", $b, Encode::FB_CROAK); 1 } ? 0 : 1)' < "$1"
+}
+if command -v perl >/dev/null 2>&1; then
+  printf 'ok \330' > "$tmp/bad-utf8"
+  ! utf8_valid "$tmp/bad-utf8" && ok "UTF-8 check rejects a cut character" \
+    || bad "UTF-8 check rejects a cut character"
+  if utf8_valid "$enote" && grep -qF 'سلام' "$enote" 2>/dev/null; then
+    ok "Persian provisional note stays valid UTF-8 past the caps"
+  else
+    bad "Persian provisional note stays valid UTF-8 past the caps"
+  fi
+  # The note above may be cut on a character boundary by luck, so also run the
+  # hook's own cleanup at every byte offset of 1- to 4-byte characters.
+  eval "$(sed -n '/^utf8_clean() {/,/^}/p' "$HOOK")"
+  sample='aس€😀b😀€سa'
+  cut_bad=0
+  n=1
+  while [ "$n" -le 21 ]; do
+    for end in head tail; do
+      printf '%s' "$sample" | "$end" -c "$n" | utf8_clean > "$tmp/cut-utf8"
+      utf8_valid "$tmp/cut-utf8" || cut_bad=$((cut_bad + 1))
+    done
+    n=$((n + 1))
+  done
+  printf '%s' "$sample" | utf8_clean > "$tmp/cut-utf8"
+  [ "$cut_bad" = 0 ] && [ "$(cat "$tmp/cut-utf8")" = "$sample" ] \
+    && ok "UTF-8 cleanup is valid at every cut and keeps whole text" \
+    || bad "UTF-8 cleanup is valid at every cut and keeps whole text ($cut_bad bad)"
+else
+  ok "perl unavailable — UTF-8 cut test skipped"
 fi
 
 exit $fail
