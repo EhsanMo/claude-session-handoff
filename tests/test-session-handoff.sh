@@ -1290,16 +1290,38 @@ else
   grep -qF '[REDACTED]' "$enote" 2>/dev/null && ok "secrets redacted in the provisional note" \
     || bad "secrets redacted in the provisional note"
 fi
-if command -v iconv >/dev/null 2>&1; then
-  if iconv -f UTF-8 -t UTF-8 "$enote" >/dev/null 2>&1 && grep -qF 'سلام' "$enote" 2>/dev/null; then
+# Strict decode with perl: macOS iconv rejects valid files of this size.
+utf8_valid() {
+  perl -MEncode -e 'local $/; my $b = <STDIN>; exit(eval { decode("UTF-8", $b, Encode::FB_CROAK); 1 } ? 0 : 1)' < "$1"
+}
+if command -v perl >/dev/null 2>&1; then
+  printf 'ok \330' > "$tmp/bad-utf8"
+  ! utf8_valid "$tmp/bad-utf8" && ok "UTF-8 check rejects a cut character" \
+    || bad "UTF-8 check rejects a cut character"
+  if utf8_valid "$enote" && grep -qF 'سلام' "$enote" 2>/dev/null; then
     ok "Persian provisional note stays valid UTF-8 past the caps"
   else
     bad "Persian provisional note stays valid UTF-8 past the caps"
-    iconv -f UTF-8 -t UTF-8 "$enote" 2>&1 >/dev/null | head -n 3
-    grep -n 'MARKER-PE\|REDACTED' "$enote" | LC_ALL=C cut -c1-40 | od -An -tx1 | head -n 12
   fi
+  # The note above may be cut on a character boundary by luck, so also run the
+  # hook's own cleanup at every byte offset of 1- to 4-byte characters.
+  eval "$(sed -n '/^utf8_clean() {/,/^}/p' "$HOOK")"
+  sample='aس€😀b😀€سa'
+  cut_bad=0
+  n=1
+  while [ "$n" -le 21 ]; do
+    for end in head tail; do
+      printf '%s' "$sample" | "$end" -c "$n" | utf8_clean > "$tmp/cut-utf8"
+      utf8_valid "$tmp/cut-utf8" || cut_bad=$((cut_bad + 1))
+    done
+    n=$((n + 1))
+  done
+  printf '%s' "$sample" | utf8_clean > "$tmp/cut-utf8"
+  [ "$cut_bad" = 0 ] && [ "$(cat "$tmp/cut-utf8")" = "$sample" ] \
+    && ok "UTF-8 cleanup is valid at every cut and keeps whole text" \
+    || bad "UTF-8 cleanup is valid at every cut and keeps whole text ($cut_bad bad)"
 else
-  ok "iconv unavailable — UTF-8 cut test skipped"
+  ok "perl unavailable — UTF-8 cut test skipped"
 fi
 
 exit $fail
